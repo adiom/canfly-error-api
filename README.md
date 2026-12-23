@@ -1,92 +1,124 @@
-# API-сервис для отслеживания ошибок 404
+# Canfly Error Tracking API
 
-Этот сервис предназначен для сбора и хранения информации о посещениях несуществующих страниц на сайте Canfly.
+[![Status: Experimental](https://img.shields.io/badge/status-experimental-orange)](#status)
+[![Tests: none](https://img.shields.io/badge/tests-none-lightgrey)](#limitations)
+[![License: not specified](https://img.shields.io/badge/license-not%20specified-lightgrey)](#license)
 
-## Установка
+A small Express/PostgreSQL API for recording visits to nonexistent pages (404s) on the Canfly website and retrieving the most recent recorded visits. It is an early-stage, single-service project: it was published in March 2025 with two commits, and the repository contains no tests, lockfile, or license file.
+
+## History
+
+The repository was created on 17 March 2025:
+
+- `af2f0a9` — initial service: Express API, PostgreSQL table initialization, and Russian README.
+- `7d2c483` — fixed handling of multiple `X-Forwarded-For` IP addresses by keeping the first address, widened the stored `ip` column to `VARCHAR(100)`, truncates unusually long IP strings, and logs original/processed IPs on insert failure.
+
+The original Russian README described `/api/errors` as returning all visits and suggested placing `.env.local` in the project root. The current code actually limits the response to 1,000 rows and loads `.env.local` from the project's parent directory, as documented below.
+
+## Status
+
+Experimental. The service is a small, working Express application as far as the tracked source shows, but it has no automated checks, no documented production hardening, and no feature development since March 2025. Preserve its experimental scope; do not treat undocumented behavior as a guarantee.
+
+## Requirements and setup
+
+Based on the tracked source:
+
+- Node.js (the exact supported version is not specified; `package.json` sets no `engines` field).
+- An SSL-enabled PostgreSQL database. The connection pool always passes `ssl: { rejectUnauthorized: false }`, so a server that does not speak SSL will not connect.
+- Dependencies from `package.json`: `express`, `pg`, `cors`, `dotenv`; `nodemon` is a dev dependency for `npm run dev`.
+
+Installation and startup (not run as part of writing this documentation):
 
 ```bash
-cd api-service
 npm install
 ```
 
-## Настройка
+Set `DATABASE_URL` in the environment, or create `.env.local` in the **parent directory** of this repository. The app loads `../.env.local` relative to `index.js`, not `./.env.local`. Existing process environment variables take precedence over values in the file. Example format (use your own credentials; do not commit them):
 
-1. Создайте файл `.env.local` в корневой директории проекта со следующим содержимым:
-
-```
-DATABASE_URL=postgresql://username:password@host:port/database
+```dotenv
+DATABASE_URL=postgresql://USER:PASSWORD@HOST:PORT/DATABASE
 ```
 
-2. Убедитесь, что база данных PostgreSQL доступна и работает.
+If `DATABASE_URL` is missing at startup, the process logs an error and exits with code 1. `.env` and `.env.local` are ignored by git.
 
-## Запуск
-
-### Режим разработки
+Start the service:
 
 ```bash
-npm run dev
+npm start        # node index.js
+npm run dev      # nodemon index.js (development)
 ```
 
-### Продакшен
+The server listens on `PORT`, defaulting to `3001`. Database initialization runs after the HTTP listener starts; it creates the `errors` table if missing and alters `errors.ip` to `VARCHAR(100)`. Initialization errors are logged but do not stop the server.
 
-```bash
-npm start
-```
+## API
 
-## API Endpoints
+The service is unauthenticated and enables CORS for all origins via `cors()` defaults.
 
-### POST /api/track-error
+### `POST /api/track-error`
 
-Сохраняет информацию о посещении ошибочной страницы.
-
-**Тело запроса:**
+Records one visit. Request body (JSON):
 
 ```json
 {
-  "path": "/несуществующая-страница",
+  "path": "/missing-page",
   "userAgent": "Mozilla/5.0 ...",
   "referer": "https://example.com"
 }
 ```
 
-**Ответ:**
+- `path` is required by the database schema (`NOT NULL`), but the route does not validate the body first; a missing `path` results in a `500` database error.
+- `userAgent` and `referer` are optional and stored as provided.
+- The client IP is taken from `X-Forwarded-For` if present, otherwise the socket remote address. Only the first comma-separated value is used. Values longer than 100 characters are truncated. The header is not verified, so clients or proxies can supply arbitrary values.
+- Success response: `200` with `{"success": true}`.
+- Failure response: `500` with `{"error": "Failed to save data"}`.
 
-```json
-{
-  "success": true
-}
-```
+### `GET /api/errors`
 
-### GET /api/errors
+Returns up to the 1,000 most recent rows from `errors`, ordered by `timestamp` descending. Each row contains the columns created by the initializer: `id`, `path`, `timestamp`, `ip`, `user_agent`, `referer`, `country`, `city`. The `country` and `city` columns exist in the schema but no tracked code populates them, so they are normally `null`. On failure the route returns `500` with `{"error": "Failed to fetch data"}`.
 
-Возвращает список всех посещений ошибочных страниц.
+There is no pagination, filtering, authentication, rate limiting, or health-check endpoint.
 
-**Ответ:**
+## Data and schema
 
-```json
-[
-  {
-    "id": 1,
-    "path": "/несуществующая-страница",
-    "timestamp": "2023-05-01T12:00:00Z",
-    "ip": "127.0.0.1",
-    "user_agent": "Mozilla/5.0 ...",
-    "referer": "https://example.com",
-    "country": "Russia",
-    "city": "Moscow"
-  }
-]
-```
+The only application table created is `errors`:
 
-## Развертывание
+| Column | Type | Notes |
+| --- | --- | --- |
+| `id` | `SERIAL PRIMARY KEY` | Generated identifier |
+| `path` | `VARCHAR(255) NOT NULL` | Missing-page path |
+| `timestamp` | `TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP` | Insert time |
+| `ip` | `VARCHAR(100)` | First forwarded IP or socket address, truncated to 100 characters |
+| `user_agent` | `TEXT` | Supplied `userAgent` |
+| `referer` | `TEXT` | Supplied `referer` |
+| `country` | `VARCHAR(100)` | Not populated by this repository |
+| `city` | `VARCHAR(100)` | Not populated by this repository |
 
-Сервис можно развернуть на любой платформе, поддерживающей Node.js, например:
+The service stores visitor IP addresses and user-agent/referer data. Treat the database and any logs containing IP addresses as sensitive; the route logs original and processed IPs when a database insert fails.
 
-- Render
-- Heroku
-- Vercel
-- DigitalOcean
+## Limitations
 
-## Интеграция с фронтендом
+- No automated tests, test script, CI workflow, or dependency lockfile is tracked.
+- No input validation on request bodies or length limits for `path` (other than the database column) and text fields.
+- No authentication, authorization, rate limiting, or abuse protection; all endpoints accept traffic from any origin.
+- Client IP trust relies directly on `X-Forwarded-For`, which is spoofable unless a trusted reverse proxy overwrites it.
+- Database migrations are an inline `CREATE TABLE IF NOT EXISTS` plus a single `ALTER TABLE`; there is no migration tool.
+- TLS certificate verification for PostgreSQL is disabled (`rejectUnauthorized: false`).
+- Errors during database initialization are logged and swallowed, leaving the server running in a partially initialized state.
+- No graceful shutdown/connection-pool cleanup is implemented.
+- `country` and `city` are unused by the tracked code.
+- No supported Node.js version is declared.
 
-Фронтенд отправляет данные о посещениях ошибочных страниц на эндпоинт `/api/track-error` и получает список всех посещений через `/api/errors`. 
+## Deployment
+
+The README may be hosted on any platform that can run a Node.js process with outbound access to PostgreSQL and configure `PORT` and `DATABASE_URL`. No platform-specific configuration is tracked. Because `.env.local` is read from the parent directory, prefer environment variables in deployments. Do not commit credentials.
+
+## License
+
+No license file or `license` field is present in the repository. Licensing terms are not specified in the tracked source; do not assume a license.
+
+## Project files
+
+- `index.js` — entire API implementation and schema initialization.
+- `package.json` — dependency list and `start`/`dev` scripts.
+- `AGENTS.md` — working guidance for coding agents.
+- `PLAN.md` — proposed future research and development, not implemented functionality.
